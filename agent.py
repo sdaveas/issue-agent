@@ -472,6 +472,23 @@ def set_ready(repo: str, ref: str | int, ready: bool, dry: bool) -> None:
        check=False)
 
 
+def auto_merge(repo: str, ref: str | int, dry: bool) -> None:
+    """Land a ready PR via GitHub auto-merge: merges now if clean, waits if not.
+
+    Only `STATUS: ready` reaches here, which the harness already gates on tests
+    passing, so this is the same trust level as the draft-to-ready flip. Auto
+    merge (not a plain merge) means a conflicting branch waits for the conflict
+    to be fixed instead of failing the tick.
+    """
+    if dry or not ref:
+        return
+    r = sh(["gh", "pr", "merge", str(ref), "-R", repo, "--auto", "--squash",
+            "--delete-branch"], check=False)
+    if r.returncode != 0:
+        print(f"  auto-merge not enabled for {repo}: {(r.stderr or '').strip()[:200]}",
+              flush=True)
+
+
 def summary_block(text: str, runs: int, max_runs: int, err: str,
                   status: str) -> str:
     body = text or "_agent produced no output_"
@@ -572,6 +589,8 @@ def tick(cfg: dict, dry: bool = False, only: str | None = None) -> int:
             pr = ship(repo, num, t["work_num"], kind, work, branch, base, text,
                       t["url"], dry)
             set_ready(repo, pr if kind == "issue" else num, status == "ready", dry)
+            if status == "ready" and cfg.get("auto_merge"):
+                auto_merge(repo, pr if kind == "issue" else num, dry)
             # 👀 becomes the verdict: 👍🏼 when done, 🤔 when the agent asks
             react(repo, trig, "+1" if status == "ready" else "confused", num, dry,
                   ack)

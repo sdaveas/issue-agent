@@ -155,6 +155,30 @@ class ReactionTest(unittest.TestCase):
         sh.assert_not_called()
 
 
+class AutoMergeTest(unittest.TestCase):
+    def test_dry_run_and_missing_pr_post_nothing(self):
+        with mock.patch.object(agent, "sh") as sh:
+            agent.auto_merge("o/r", 7, dry=True)
+            agent.auto_merge("o/r", "", dry=False)
+        sh.assert_not_called()
+
+    def test_ready_pr_gets_github_auto_merge(self):
+        ok = subprocess.CompletedProcess(["gh"], 0, stdout="", stderr="")
+        with mock.patch.object(agent, "sh", return_value=ok) as sh:
+            agent.auto_merge("o/r", 7, dry=False)
+        cmd = sh.call_args[0][0]
+        self.assertEqual(cmd[:5], ["gh", "pr", "merge", "7", "-R"])
+        self.assertIn("--auto", cmd)
+
+    def test_disabled_repo_just_logs(self):
+        failed = subprocess.CompletedProcess(["gh"], 1, stdout="",
+                                             stderr="Auto-merge is not allowed")
+        with mock.patch.object(agent, "sh", return_value=failed), \
+                mock.patch("builtins.print") as out:
+            agent.auto_merge("o/r", 7, dry=False)
+        self.assertIn("auto-merge not enabled", out.call_args[0][0])
+
+
 class StatusTest(unittest.TestCase):
     def test_last_status_wins(self):
         text = "STATUS: blocked\nmore work\nSTATUS: ready"
