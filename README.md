@@ -21,7 +21,7 @@ Runtime is container-only: no `--init` inside the image, but the host should add
 ## Test
 
 ```sh
-python3 -m unittest -v test_agent
+python3 -m unittest discover -v
 ```
 
 ## Run
@@ -79,4 +79,7 @@ pass an installation token as `GH_TOKEN` the same way.
 - `GH_TOKEN` is passed at runtime, never baked into the image. The agent child
   that runs opencode gets no token and a shell allowlist
   (`xdg/opencode/opencode.json`).
+- Reactions track each run: 👀 on pickup, then 👍🏼 when done or 🤔 when the agent
+  asks a question. A 👍🏼 on one of the agent's "... what do you think?" comments
+  is treated as yes.
 - Pin `OPENCODE_VERSION` with `--build-arg` when you need a different opencode.

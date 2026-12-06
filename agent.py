@@ -34,6 +34,7 @@ STATE_PATH = DATA / "state.json"
 CONFIG_PATH = Path(os.environ.get("IA_CONFIG", APP / "config.json"))
 
 TRIGGER = re.compile(r"^/agent(?:\s|$)")
+QUESTION = re.compile(r"what do you think\?", re.I)
 BRANCH = "agent/issue-{num}"
 
 
@@ -118,14 +119,15 @@ def pick_trigger(issue: dict, entry: dict, allow: set[str],
 
     On our own issue or on a PR we opened, any comment from us counts: it is our
     thread, so replying is the instruction. On someone else's issue we need the
-    explicit `/agent` green light. The waterfall below picks one per run.
+    explicit `/agent` green light. A 👍🏼 reaction on one of our questions is also
+    an instruction: it means yes. The waterfall below picks one per run.
     """
     wm = tuple(entry.get("watermark") or ("", ""))
     ours = (issue.get("kind") == "pr"
             or operator(issue["author"]["login"], allow, bot))
     cands = [c for c in issue.get("comments") or []
              if operator(c["author"]["login"], allow, bot) and ckey(c) > wm
-             and (ours or is_trigger(c["body"]))]
+             and (ours or is_trigger(c["body"]) or c.get("reaction"))]
     if cands:
         return max(cands, key=ckey)
     if not entry and operator(issue["author"]["login"], allow, bot) \
@@ -143,9 +145,12 @@ def build_prompt(brief: str, issue: dict, allow: set[str], wm: tuple[str, str],
                  trig: dict, bot: str = "") -> str:
     trusted_issue = operator(issue["author"]["login"], allow, bot)
     who = trig["author"]["login"]
+    title = f"## Current task — from {who}"
+    if trig.get("reaction"):
+        title += " (👍🏼 on your question means yes)"
     parts = [
         brief,
-        f"## Current task — from {who}",
+        title,
         block("TRUSTED" if operator(who, allow, bot) else "UNTRUSTED", who,
               trig["body"]),
         f"## Issue #{issue['number']} (background): {issue['title']}",
@@ -156,6 +161,7 @@ def build_prompt(brief: str, issue: dict, allow: set[str], wm: tuple[str, str],
     # fresh instruction if the bot account were ever trusted
     recent = [c for c in issue.get("comments") or []
               if ckey(c) > wm and ckey(c) != ckey(trig)
+              and not c.get("reaction")
               and not (bot and c["author"]["login"] == bot)]
     if recent:
         parts.append("## Comments since the last run")
@@ -319,21 +325,76 @@ def status_of(text: str) -> str:
     return "blocked"
 
 
-def react(repo: str, target: dict, content: str, num: int,
-          dry: bool = False) -> None:
-    """Acknowledge the trigger: 👀 on pickup, 👍/🤔 on the result.
+def comment_id(comment: dict) -> str:
+    """The numeric id from a comment URL (review bodies have none)."""
+    m = re.search(r"(\d+)$", comment.get("url") or "")
+    return m.group(1) if m else ""
+
+
+def reactions(repo: str, comment: dict) -> list[dict]:
+    cid = comment_id(comment)
+    if not cid:
+        return []
+    out = gh("api", f"repos/{repo}/issues/comments/{cid}/reactions?per_page=100",
+             check=False)
+    try:
+        return json.loads(out or "[]")
+    except ValueError:
+        return []
+
+
+def question_approvals(repo: str, comments: list[dict], allow: set[str],
+                       bot: str = "") -> list[dict]:
+    """👍🏼 by an allowlisted human on one of our "... what do you think?" comments.
+
+    A reaction is not a comment, so turn it into a synthetic trigger: the next run
+    is told "yes" without inventing a comment on GitHub.
+    """
+    out = []
+    for c in comments:
+        if not QUESTION.search(c.get("body") or ""):
+            continue
+        if bot and c["author"]["login"] != bot:
+            continue  # only our own question comments, when we have an identity
+        for r in reactions(repo, c):
+            who = (r.get("user") or {}).get("login") or ""
+            if r.get("content") != "+1" or not operator(who, allow, bot):
+                continue
+            rid = r.get("id")
+            out.append({
+                "id": f"reaction-{rid}",
+                "databaseId": f"reaction-{rid}",
+                "createdAt": r.get("created_at") or "",
+                "body": "yes",
+                "author": {"login": who},
+                "reaction": True,
+            })
+    return out
+
+
+def react(repo: str, target: dict, content: str, num: int = 0,
+          dry: bool = False, remove: str | None = None) -> str:
+    """Acknowledge the trigger: 👀 on pickup, 👍🏼/🤔 on the result.
 
     The same rule holds for every kind of trigger: a comment gets its own
     reaction; an issue body or a review body has no comment to point at, so
-    the thread (the issue or PR) gets it instead.
+    the thread gets it instead. GitHub keeps old reactions, so "👀 -> 👍🏼"
+    means deleting the reaction we just added before adding the new one.
+    Returns the new reaction id so the caller can replace it later.
     """
-    if dry:
-        return
-    m = re.search(r"(\d+)$", target.get("url") or "")
-    path = (f"repos/{repo}/issues/comments/{m.group(1)}/reactions" if m
+    if dry or target.get("reaction"):
+        return ""
+    cid = comment_id(target)
+    path = (f"repos/{repo}/issues/comments/{cid}/reactions" if cid
             else f"repos/{repo}/issues/{num}/reactions")
-    sh(["gh", "api", "-X", "POST", path,
-        "-f", f"content={content}"], check=False)
+    if remove:
+        sh(["gh", "api", "-X", "DELETE", f"{path}/{remove}"], check=False)
+    p = sh(["gh", "api", "-X", "POST", path,
+            "-f", f"content={content}"], check=False)
+    try:
+        return str(json.loads(getattr(p, "stdout", "") or "").get("id") or "")
+    except (ValueError, AttributeError):
+        return ""
 
 
 def thread_head(repo: str, num: int) -> tuple[str, str]:
@@ -442,12 +503,17 @@ def summary_block(text: str, runs: int, max_runs: int, err: str,
 # ---------------------------------------------------------------- loop
 
 
-def fetch_targets(repo: str) -> list[dict]:
+def fetch_targets(repo: str, allow: set[str] | None = None,
+                  bot: str = "") -> list[dict]:
     """Open issues, plus our own agent/* PRs where the follow-up conversation happens."""
+    allow = allow or set()
     out = []
     for i in json.loads(gh("issue", "list", "-R", repo, "--state", "open", "--limit", "100",
                            "--json", "number,title,body,author,comments,url")):
-        out.append({**i, "kind": "issue", "work_num": i["number"],
+        comments = list(i.get("comments") or [])
+        comments += question_approvals(repo, comments, allow, bot)
+        out.append({**i, "comments": comments, "kind": "issue",
+                    "work_num": i["number"],
                     "branch": BRANCH.format(num=i["number"])})
     for p in json.loads(gh("pr", "list", "-R", repo, "--state", "open", "--limit", "100",
                            "--json", "number,title,body,author,comments,reviews,"
@@ -460,6 +526,7 @@ def fetch_targets(repo: str) -> list[dict]:
             if r.get("body"):
                 comments.append({"author": r["author"], "body": r["body"],
                                  "createdAt": r.get("submittedAt", "")})
+        comments += question_approvals(repo, comments, allow, bot)
         out.append({**p, "comments": comments, "kind": "pr",
                     "work_num": int(m.group(1)), "branch": p["headRefName"]})
     return out
@@ -476,7 +543,7 @@ def tick(cfg: dict, dry: bool = False, only: str | None = None) -> int:
     worked = 0
 
     for repo in cfg["repos"]:
-        for t in fetch_targets(repo):
+        for t in fetch_targets(repo, allow, bot):
             num, kind = t["number"], t["kind"]
             key = f"{repo}#{num}"
             if only and only not in (key, str(num)):
@@ -496,7 +563,7 @@ def tick(cfg: dict, dry: bool = False, only: str | None = None) -> int:
 
             print(f"[{key}] {kind} run {entry.get('runs', 0) + 1}/{max_runs} "
                   f"trigger={trig['author']['login']}:{trig.get('id')}", flush=True)
-            react(repo, trig, "eyes", num, dry)
+            ack = react(repo, trig, "eyes", num, dry)
             prepare(repo, t["work_num"], work, base, branch)
             if os.geteuid() == 0:  # the agent must be able to edit its copy
                 sh(["chown", "-R", "agent:agent", str(work)])
@@ -524,7 +591,9 @@ def tick(cfg: dict, dry: bool = False, only: str | None = None) -> int:
             set_ready(repo, pr if kind == "issue" else num, status == "ready", dry)
             if status == "ready" and cfg.get("auto_merge"):
                 auto_merge(repo, pr if kind == "issue" else num, dry)
-            react(repo, trig, "+1" if status == "ready" else "confused", num, dry)
+            # 👀 becomes the verdict: 👍🏼 when done, 🤔 when the agent asks
+            react(repo, trig, "+1" if status == "ready" else "confused", num, dry,
+                  ack)
             body = summary_block(text, entry["runs"], max_runs, err, status)
             shot = SCREENSHOT.search(text or "")
             if shot and not dry:

@@ -1,5 +1,7 @@
 .DS_Store
 ._*
+__pycache__/
+*.pyc
 node_modules/
 config.json
 secrets/
