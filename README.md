@@ -18,6 +18,12 @@ Runtime is container-only: no `--init` inside the image, but the host should add
 `--init`, `--shm-size=1g` (Chromium dies on the 64 MB default) and
 `--memory=4g`.
 
+## Test
+
+```sh
+python3 -m unittest discover -s tests
+```
+
 ## Run
 
 ```sh
@@ -51,4 +57,7 @@ issue-to-PR bookkeeping; the PRs themselves are on GitHub.
 - `GH_TOKEN` is passed at runtime, never baked into the image. The agent child
   that runs opencode gets no token and a shell allowlist
   (`xdg/opencode/opencode.json`).
+- Reactions track each run: 👀 on pickup, then 👍🏼 when done or 🤔 when the agent
+  asks a question. A 👍🏼 on one of the agent's "... what do you think?" comments
+  is treated as yes.
 - Pin `OPENCODE_VERSION` with `--build-arg` when you need a different opencode.
