@@ -95,7 +95,18 @@ def ckey(c: dict) -> tuple[str, str]:
     return (c.get("createdAt") or "", str(c.get("databaseId") or c.get("id") or ""))
 
 
-def pick_trigger(issue: dict, entry: dict, allow: set[str]) -> dict | None:
+def operator(login: str, allow: set[str], bot: str = "") -> bool:
+    """An account allowed to direct work. The agent's own login never is.
+
+    `bot` is the account the agent writes as when it is separate from the
+    humans in `allowlist`. It is our own output, not an instruction, even if
+    someone also adds it to `allowlist`.
+    """
+    return login in allow and login != bot
+
+
+def pick_trigger(issue: dict, entry: dict, allow: set[str],
+                 bot: str = "") -> dict | None:
     """Newest allowlisted comment past the watermark that qualifies as an instruction.
 
     On our own issue or on a PR we opened, any comment from us counts: it is our
@@ -103,13 +114,15 @@ def pick_trigger(issue: dict, entry: dict, allow: set[str]) -> dict | None:
     explicit `/agent` green light. The waterfall below picks one per run.
     """
     wm = tuple(entry.get("watermark") or ("", ""))
-    ours = issue.get("kind") == "pr" or issue["author"]["login"] in allow
+    ours = (issue.get("kind") == "pr"
+            or operator(issue["author"]["login"], allow, bot))
     cands = [c for c in issue.get("comments") or []
-             if c["author"]["login"] in allow and ckey(c) > wm
+             if operator(c["author"]["login"], allow, bot) and ckey(c) > wm
              and (ours or is_trigger(c["body"]))]
     if cands:
         return max(cands, key=ckey)
-    if not entry and issue["author"]["login"] in allow and issue.get("kind") != "pr":
+    if not entry and operator(issue["author"]["login"], allow, bot) \
+            and issue.get("kind") != "pr":
         return {"id": "body", "createdAt": "", "databaseId": "",
                 "body": issue["body"], "author": issue["author"], "first": True}
     return None
@@ -120,23 +133,28 @@ def block(kind: str, who: str, body: str) -> str:
 
 
 def build_prompt(brief: str, issue: dict, allow: set[str], wm: tuple[str, str],
-                 trig: dict) -> str:
-    trusted_issue = issue["author"]["login"] in allow
+                 trig: dict, bot: str = "") -> str:
+    trusted_issue = operator(issue["author"]["login"], allow, bot)
     who = trig["author"]["login"]
     parts = [
         brief,
         f"## Current task — from {who}",
-        block("TRUSTED" if who in allow else "UNTRUSTED", who, trig["body"]),
+        block("TRUSTED" if operator(who, allow, bot) else "UNTRUSTED", who,
+              trig["body"]),
         f"## Issue #{issue['number']} (background): {issue['title']}",
         block("TRUSTED" if trusted_issue else "UNTRUSTED", issue["author"]["login"],
               issue["body"] or "(no body)"),
     ]
+    # our own replies are not discussion to re-read, and could look like a
+    # fresh instruction if the bot account were ever trusted
     recent = [c for c in issue.get("comments") or []
-              if ckey(c) > wm and ckey(c) != ckey(trig)]
+              if ckey(c) > wm and ckey(c) != ckey(trig)
+              and not (bot and c["author"]["login"] == bot)]
     if recent:
         parts.append("## Comments since the last run")
         for c in recent:
-            kind = "TRUSTED" if c["author"]["login"] in allow else "UNTRUSTED"
+            kind = ("TRUSTED" if operator(c["author"]["login"], allow, bot)
+                    else "UNTRUSTED")
             parts.append(block(kind, c["author"]["login"], c["body"]))
     return "\n".join(parts)
 
@@ -294,13 +312,20 @@ def status_of(text: str) -> str:
     return "blocked"
 
 
-def react(repo: str, comment: dict, content: str, dry: bool = False) -> None:
-    """Acknowledge the trigger: 👀 on pickup, 👍/🤔 on the result."""
-    m = re.search(r"(\d+)$", comment.get("url") or "")
-    if dry or not m:  # review bodies have no comment id
+def react(repo: str, target: dict, content: str, num: int,
+          dry: bool = False) -> None:
+    """Acknowledge the trigger: 👀 on pickup, 👍/🤔 on the result.
+
+    The same rule holds for every kind of trigger: a comment gets its own
+    reaction; an issue body or a review body has no comment to point at, so
+    the thread (the issue or PR) gets it instead.
+    """
+    if dry:
         return
-    sh(["gh", "api", "-X", "POST",
-        f"repos/{repo}/issues/comments/{m.group(1)}/reactions",
+    m = re.search(r"(\d+)$", target.get("url") or "")
+    path = (f"repos/{repo}/issues/comments/{m.group(1)}/reactions" if m
+            else f"repos/{repo}/issues/{num}/reactions")
+    sh(["gh", "api", "-X", "POST", path,
         "-f", f"content={content}"], check=False)
 
 
@@ -418,6 +443,7 @@ def fetch_targets(repo: str) -> list[dict]:
 
 def tick(cfg: dict, dry: bool = False, only: str | None = None) -> int:
     allow = set(cfg.get("allowlist") or [])
+    bot = str(cfg.get("bot") or "").strip().lstrip("@")
     model = cfg.get("model") or sys.exit("config.json: set \"model\"")
     max_runs = int(cfg.get("max_runs") or 4)
     timeout = int(cfg.get("timeout") or 1800)
@@ -434,7 +460,7 @@ def tick(cfg: dict, dry: bool = False, only: str | None = None) -> int:
             entry = state.get(key, {})
             if entry.get("runs", 0) >= max_runs:
                 continue
-            trig = pick_trigger(t, entry, allow)
+            trig = pick_trigger(t, entry, allow, bot)
             if not trig:
                 continue
 
@@ -442,11 +468,11 @@ def tick(cfg: dict, dry: bool = False, only: str | None = None) -> int:
             branch = t["branch"]
             base = default_branch(repo)
             wm = ckey(trig)
-            prompt = build_prompt(brief, t, allow, wm, trig)
+            prompt = build_prompt(brief, t, allow, wm, trig, bot)
 
             print(f"[{key}] {kind} run {entry.get('runs', 0) + 1}/{max_runs} "
                   f"trigger={trig['author']['login']}:{trig.get('id')}", flush=True)
-            react(repo, trig, "eyes", dry)
+            react(repo, trig, "eyes", num, dry)
             prepare(repo, t["work_num"], work, base, branch)
             if os.geteuid() == 0:  # the agent must be able to edit its copy
                 sh(["chown", "-R", "agent:agent", str(work)])
@@ -472,7 +498,7 @@ def tick(cfg: dict, dry: bool = False, only: str | None = None) -> int:
             pr = ship(repo, num, t["work_num"], kind, work, branch, base, text,
                       t["url"], dry)
             set_ready(repo, pr if kind == "issue" else num, status == "ready", dry)
-            react(repo, trig, "+1" if status == "ready" else "confused", dry)
+            react(repo, trig, "+1" if status == "ready" else "confused", num, dry)
             body = summary_block(text, entry["runs"], max_runs, err, status)
             shot = SCREENSHOT.search(text or "")
             if shot and not dry:
