@@ -79,8 +79,15 @@ def sh(cmd: list[str], cwd: Path | None = None, env: dict | None = None,
                           text=True, check=check, timeout=timeout)
 
 
-def gh(*args: str, check: bool = True) -> str:
-    return sh(["gh", *args], check=check).stdout
+def gh(*args: str, check: bool = True, retries: int = 1) -> str:
+    """Run gh, retrying once by default to ride out a transient network blip."""
+    for attempt in range(retries + 1):
+        try:
+            return sh(["gh", *args], check=check).stdout
+        except subprocess.CalledProcessError:
+            if not check or attempt >= retries:
+                raise
+            time.sleep(1)
 
 
 # ---------------------------------------------------------------- the gate
@@ -522,6 +529,12 @@ def tick(cfg: dict, dry: bool = False, only: str | None = None) -> int:
     return worked
 
 
+def tick_failed(e: Exception) -> str:
+    """The error plus captured stderr, so a transient cause survives the tick."""
+    stderr = (getattr(e, "stderr", "") or "").strip()
+    return f"tick failed: {e}" + (f": {stderr[-1000:]}" if stderr else "")
+
+
 def main() -> None:
     args = sys.argv[1:]
     dry = "--dry-run" in args
@@ -545,7 +558,7 @@ def main() -> None:
         try:
             tick(cfg, dry, only)
         except Exception as e:  # a bad tick must not kill the loop
-            print(f"tick failed: {e}", file=sys.stderr, flush=True)
+            print(tick_failed(e), file=sys.stderr, flush=True)
         time.sleep(interval)
 
 
