@@ -295,21 +295,24 @@ def ship(repo: str, num: int, issue_num: int, kind: str, work: Path, branch: str
         pr_url = gh("pr", "list", "-R", repo, "--head", branch, "--state", "open",
                     "--json", "url", "-q", ".[0].url", check=False).strip()
         if pr_url:
-            sh(["gh", "pr", "comment", pr_url, "--body", summary], check=False)
+            sh(["gh", "pr", "comment", pr_url, "--body", BOT + summary], check=False)
             return pr_url
         title = f"[agent] issue #{issue_num}"
-        body = f"Closes #{issue_num}\n\n{summary}"
+        body = f"{BOT}Closes #{issue_num}\n\n{summary}"
         made = sh(["gh", "pr", "create", "--draft", "-R", repo, "--head", branch,
                    "--base", base, "--title", title, "--body", body], check=False)
         return made.stdout.strip() if made.returncode == 0 else ""
     return pr_url
 
 
+BOT = "\N{ROBOT FACE} "  # marks every comment as the agent's, not the operator's
+
+
 def comment(repo: str, num: int, kind: str, body: str, dry: bool) -> None:
     if dry or not body:
         return
     gh("pr" if kind == "pr" else "issue", "comment", str(num), "-R", repo,
-       "--body", body, check=False)
+       "--body", BOT + body, check=False)
 
 
 def status_of(text: str) -> str:
