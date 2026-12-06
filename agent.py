@@ -80,8 +80,15 @@ def sh(cmd: list[str], cwd: Path | None = None, env: dict | None = None,
                           text=True, check=check, timeout=timeout)
 
 
-def gh(*args: str, check: bool = True) -> str:
-    return sh(["gh", *args], check=check).stdout
+def gh(*args: str, check: bool = True, retries: int = 1) -> str:
+    """Run gh, retrying once by default to ride out a transient network blip."""
+    for attempt in range(retries + 1):
+        try:
+            return sh(["gh", *args], check=check).stdout
+        except subprocess.CalledProcessError:
+            if not check or attempt >= retries:
+                raise
+            time.sleep(1)
 
 
 # ---------------------------------------------------------------- the gate
@@ -96,7 +103,18 @@ def ckey(c: dict) -> tuple[str, str]:
     return (c.get("createdAt") or "", str(c.get("databaseId") or c.get("id") or ""))
 
 
-def pick_trigger(issue: dict, entry: dict, allow: set[str]) -> dict | None:
+def operator(login: str, allow: set[str], bot: str = "") -> bool:
+    """An account allowed to direct work. The agent's own login never is.
+
+    `bot` is the account the agent writes as when it is separate from the
+    humans in `allowlist`. It is our own output, not an instruction, even if
+    someone also adds it to `allowlist`.
+    """
+    return login in allow and login != bot
+
+
+def pick_trigger(issue: dict, entry: dict, allow: set[str],
+                 bot: str = "") -> dict | None:
     """Newest allowlisted comment past the watermark that qualifies as an instruction.
 
     On our own issue or on a PR we opened, any comment from us counts: it is our
@@ -105,13 +123,15 @@ def pick_trigger(issue: dict, entry: dict, allow: set[str]) -> dict | None:
     an instruction: it means yes. The waterfall below picks one per run.
     """
     wm = tuple(entry.get("watermark") or ("", ""))
-    ours = issue.get("kind") == "pr" or issue["author"]["login"] in allow
+    ours = (issue.get("kind") == "pr"
+            or operator(issue["author"]["login"], allow, bot))
     cands = [c for c in issue.get("comments") or []
-             if c["author"]["login"] in allow and ckey(c) > wm
+             if operator(c["author"]["login"], allow, bot) and ckey(c) > wm
              and (ours or is_trigger(c["body"]) or c.get("reaction"))]
     if cands:
         return max(cands, key=ckey)
-    if not entry and issue["author"]["login"] in allow and issue.get("kind") != "pr":
+    if not entry and operator(issue["author"]["login"], allow, bot) \
+            and issue.get("kind") != "pr":
         return {"id": "body", "createdAt": "", "databaseId": "",
                 "body": issue["body"], "author": issue["author"], "first": True}
     return None
@@ -122,8 +142,8 @@ def block(kind: str, who: str, body: str) -> str:
 
 
 def build_prompt(brief: str, issue: dict, allow: set[str], wm: tuple[str, str],
-                 trig: dict) -> str:
-    trusted_issue = issue["author"]["login"] in allow
+                 trig: dict, bot: str = "") -> str:
+    trusted_issue = operator(issue["author"]["login"], allow, bot)
     who = trig["author"]["login"]
     title = f"## Current task — from {who}"
     if trig.get("reaction"):
@@ -131,18 +151,23 @@ def build_prompt(brief: str, issue: dict, allow: set[str], wm: tuple[str, str],
     parts = [
         brief,
         title,
-        block("TRUSTED" if who in allow else "UNTRUSTED", who, trig["body"]),
+        block("TRUSTED" if operator(who, allow, bot) else "UNTRUSTED", who,
+              trig["body"]),
         f"## Issue #{issue['number']} (background): {issue['title']}",
         block("TRUSTED" if trusted_issue else "UNTRUSTED", issue["author"]["login"],
               issue["body"] or "(no body)"),
     ]
+    # our own replies are not discussion to re-read, and could look like a
+    # fresh instruction if the bot account were ever trusted
     recent = [c for c in issue.get("comments") or []
               if ckey(c) > wm and ckey(c) != ckey(trig)
-              and not c.get("reaction")]
+              and not c.get("reaction")
+              and not (bot and c["author"]["login"] == bot)]
     if recent:
         parts.append("## Comments since the last run")
         for c in recent:
-            kind = "TRUSTED" if c["author"]["login"] in allow else "UNTRUSTED"
+            kind = ("TRUSTED" if operator(c["author"]["login"], allow, bot)
+                    else "UNTRUSTED")
             parts.append(block(kind, c["author"]["login"], c["body"]))
     return "\n".join(parts)
 
@@ -318,8 +343,8 @@ def reactions(repo: str, comment: dict) -> list[dict]:
         return []
 
 
-def question_approvals(repo: str, comments: list[dict],
-                       allow: set[str]) -> list[dict]:
+def question_approvals(repo: str, comments: list[dict], allow: set[str],
+                       bot: str = "") -> list[dict]:
     """👍🏼 by an allowlisted human on one of our "... what do you think?" comments.
 
     A reaction is not a comment, so turn it into a synthetic trigger: the next run
@@ -329,9 +354,11 @@ def question_approvals(repo: str, comments: list[dict],
     for c in comments:
         if not QUESTION.search(c.get("body") or ""):
             continue
+        if bot and c["author"]["login"] != bot:
+            continue  # only our own question comments, when we have an identity
         for r in reactions(repo, c):
             who = (r.get("user") or {}).get("login") or ""
-            if r.get("content") != "+1" or who not in allow:
+            if r.get("content") != "+1" or not operator(who, allow, bot):
                 continue
             rid = r.get("id")
             out.append({
@@ -345,26 +372,28 @@ def question_approvals(repo: str, comments: list[dict],
     return out
 
 
-def react(repo: str, comment: dict, content: str, dry: bool = False,
-          remove: str | None = None) -> str:
-    """Acknowledge a comment: 👀 on pickup, 👍🏼/🤔 on the result.
+def react(repo: str, target: dict, content: str, num: int = 0,
+          dry: bool = False, remove: str | None = None) -> str:
+    """Acknowledge the trigger: 👀 on pickup, 👍🏼/🤔 on the result.
 
-    GitHub keeps old reactions, so "👀 -> 👍🏼" means deleting the reaction we
-    just added (its id comes back from the POST) before adding the new one.
+    The same rule holds for every kind of trigger: a comment gets its own
+    reaction; an issue body or a review body has no comment to point at, so
+    the thread gets it instead. GitHub keeps old reactions, so "👀 -> 👍🏼"
+    means deleting the reaction we just added before adding the new one.
     Returns the new reaction id so the caller can replace it later.
     """
-    cid = comment_id(comment)
-    if dry or not cid:
+    if dry or target.get("reaction"):
         return ""
-    if remove:  # the 👀 added when we picked this comment up
-        sh(["gh", "api", "-X", "DELETE",
-            f"repos/{repo}/issues/comments/{cid}/reactions/{remove}"], check=False)
-    p = sh(["gh", "api", "-X", "POST",
-            f"repos/{repo}/issues/comments/{cid}/reactions",
+    cid = comment_id(target)
+    path = (f"repos/{repo}/issues/comments/{cid}/reactions" if cid
+            else f"repos/{repo}/issues/{num}/reactions")
+    if remove:
+        sh(["gh", "api", "-X", "DELETE", f"{path}/{remove}"], check=False)
+    p = sh(["gh", "api", "-X", "POST", path,
             "-f", f"content={content}"], check=False)
     try:
-        return str(json.loads(p.stdout).get("id") or "")
-    except ValueError:
+        return str(json.loads(getattr(p, "stdout", "") or "").get("id") or "")
+    except (ValueError, AttributeError):
         return ""
 
 
@@ -457,14 +486,15 @@ def summary_block(text: str, runs: int, max_runs: int, err: str,
 # ---------------------------------------------------------------- loop
 
 
-def fetch_targets(repo: str, allow: set[str] | None = None) -> list[dict]:
+def fetch_targets(repo: str, allow: set[str] | None = None,
+                  bot: str = "") -> list[dict]:
     """Open issues, plus our own agent/* PRs where the follow-up conversation happens."""
     allow = allow or set()
     out = []
     for i in json.loads(gh("issue", "list", "-R", repo, "--state", "open", "--limit", "100",
                            "--json", "number,title,body,author,comments,url")):
         comments = list(i.get("comments") or [])
-        comments += question_approvals(repo, comments, allow)
+        comments += question_approvals(repo, comments, allow, bot)
         out.append({**i, "comments": comments, "kind": "issue",
                     "work_num": i["number"],
                     "branch": BRANCH.format(num=i["number"])})
@@ -479,7 +509,7 @@ def fetch_targets(repo: str, allow: set[str] | None = None) -> list[dict]:
             if r.get("body"):
                 comments.append({"author": r["author"], "body": r["body"],
                                  "createdAt": r.get("submittedAt", "")})
-        comments += question_approvals(repo, comments, allow)
+        comments += question_approvals(repo, comments, allow, bot)
         out.append({**p, "comments": comments, "kind": "pr",
                     "work_num": int(m.group(1)), "branch": p["headRefName"]})
     return out
@@ -487,6 +517,7 @@ def fetch_targets(repo: str, allow: set[str] | None = None) -> list[dict]:
 
 def tick(cfg: dict, dry: bool = False, only: str | None = None) -> int:
     allow = set(cfg.get("allowlist") or [])
+    bot = str(cfg.get("bot") or "").strip().lstrip("@")
     model = cfg.get("model") or sys.exit("config.json: set \"model\"")
     max_runs = int(cfg.get("max_runs") or 4)
     timeout = int(cfg.get("timeout") or 1800)
@@ -495,7 +526,7 @@ def tick(cfg: dict, dry: bool = False, only: str | None = None) -> int:
     worked = 0
 
     for repo in cfg["repos"]:
-        for t in fetch_targets(repo, allow):
+        for t in fetch_targets(repo, allow, bot):
             num, kind = t["number"], t["kind"]
             key = f"{repo}#{num}"
             if only and only not in (key, str(num)):
@@ -503,7 +534,7 @@ def tick(cfg: dict, dry: bool = False, only: str | None = None) -> int:
             entry = state.get(key, {})
             if entry.get("runs", 0) >= max_runs:
                 continue
-            trig = pick_trigger(t, entry, allow)
+            trig = pick_trigger(t, entry, allow, bot)
             if not trig:
                 continue
 
@@ -511,11 +542,11 @@ def tick(cfg: dict, dry: bool = False, only: str | None = None) -> int:
             branch = t["branch"]
             base = default_branch(repo)
             wm = ckey(trig)
-            prompt = build_prompt(brief, t, allow, wm, trig)
+            prompt = build_prompt(brief, t, allow, wm, trig, bot)
 
             print(f"[{key}] {kind} run {entry.get('runs', 0) + 1}/{max_runs} "
                   f"trigger={trig['author']['login']}:{trig.get('id')}", flush=True)
-            ack = react(repo, trig, "eyes", dry)
+            ack = react(repo, trig, "eyes", num, dry)
             prepare(repo, t["work_num"], work, base, branch)
             if os.geteuid() == 0:  # the agent must be able to edit its copy
                 sh(["chown", "-R", "agent:agent", str(work)])
@@ -542,7 +573,8 @@ def tick(cfg: dict, dry: bool = False, only: str | None = None) -> int:
                       t["url"], dry)
             set_ready(repo, pr if kind == "issue" else num, status == "ready", dry)
             # 👀 becomes the verdict: 👍🏼 when done, 🤔 when the agent asks
-            react(repo, trig, "+1" if status == "ready" else "confused", dry, ack)
+            react(repo, trig, "+1" if status == "ready" else "confused", num, dry,
+                  ack)
             body = summary_block(text, entry["runs"], max_runs, err, status)
             shot = SCREENSHOT.search(text or "")
             if shot and not dry:
@@ -564,6 +596,12 @@ def tick(cfg: dict, dry: bool = False, only: str | None = None) -> int:
                 print(f"  -> {pr}", flush=True)
             worked += 1
     return worked
+
+
+def tick_failed(e: Exception) -> str:
+    """The error plus captured stderr, so a transient cause survives the tick."""
+    stderr = (getattr(e, "stderr", "") or "").strip()
+    return f"tick failed: {e}" + (f": {stderr[-1000:]}" if stderr else "")
 
 
 def main() -> None:
@@ -589,7 +627,7 @@ def main() -> None:
         try:
             tick(cfg, dry, only)
         except Exception as e:  # a bad tick must not kill the loop
-            print(f"tick failed: {e}", file=sys.stderr, flush=True)
+            print(tick_failed(e), file=sys.stderr, flush=True)
         time.sleep(interval)
 
 

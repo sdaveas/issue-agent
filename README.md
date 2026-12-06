@@ -21,7 +21,7 @@ Runtime is container-only: no `--init` inside the image, but the host should add
 ## Test
 
 ```sh
-python3 -m unittest discover -s tests
+python3 -m unittest discover -v
 ```
 
 ## Run
@@ -44,13 +44,35 @@ auth supports):
 {
   "repos": ["owner/repo"],
   "allowlist": ["owner"],
+  "bot": "owner-agent",
   "model": "provider/model",
   "interval": 300
 }
 ```
 
-State lives under `/data` (`$IA_DATA`). Losing it costs nothing but the
-issue-to-PR bookkeeping; the PRs themselves are on GitHub.
+`bot` is optional; it is the GitHub login the poller writes as when it is not
+your own account (see below). State lives under `/data` (`$IA_DATA`). Losing it
+costs nothing but the issue-to-PR bookkeeping; the PRs themselves are on GitHub.
+
+## Separate bot account
+
+By default the poller acts as whoever owns `GH_TOKEN`, so its PRs and comments
+look like you talking to yourself. Give it its own identity instead:
+
+1. Create a dedicated GitHub account — a machine user, or a GitHub App for an
+   organisation — and add it as a collaborator with write access to every repo
+   in `config.json`.
+2. Mint a token for that account (a fine-grained PAT with Contents, Issues and
+   Pull requests read/write is enough) and pass **it** as `GH_TOKEN`. Your own
+   token is no longer needed by the container.
+3. Keep the humans in `allowlist` and put the bot's login in `bot`:
+   `"allowlist": ["owner"], "bot": "owner-agent"`.
+
+The bot's issues and comments are treated as the agent's own output: they never
+count as instructions, even if the login also appears in `allowlist`, so the
+agent cannot wake itself. Comments and reviews from `allowlist` humans still
+trigger work. A GitHub App also gives the `[bot]` badge and short-lived tokens;
+pass an installation token as `GH_TOKEN` the same way.
 
 ## Notes
 
