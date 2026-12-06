@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Checks for the poller plumbing that hides transient gh failures."""
+"""Checks for the poller plumbing, gate, and reaction handling. Run with:
+
+    python3 -m unittest -v test_agent
+"""
 
 import subprocess
 import unittest
@@ -48,6 +51,117 @@ class TickFailedTest(unittest.TestCase):
     def test_without_stderr(self):
         self.assertEqual(agent.tick_failed(RuntimeError("boom")),
                          "tick failed: boom")
+
+
+def issue(author="owner", kind="issue", number=2, body="please fix",
+          comments=()):
+    return {"number": number, "kind": kind, "title": "a title", "body": body,
+            "url": f"https://github.com/o/r/issues/{number}",
+            "author": {"login": author}, "comments": list(comments)}
+
+
+def comment(login, body="looks good", when="2026-01-01T00:00:00Z", cid="1",
+            url=None):
+    return {"author": {"login": login}, "body": body, "createdAt": when,
+            "databaseId": cid,
+            "url": url or f"https://github.com/o/r/issues/2#issuecomment-{cid}"}
+
+
+class TriggerTest(unittest.TestCase):
+    allow = {"owner"}
+    bot = "owner-agent"
+
+    def test_only_slash_agent_is_a_trigger(self):
+        self.assertTrue(agent.is_trigger("/agent"))
+        self.assertTrue(agent.is_trigger("/agent please fix"))
+        self.assertFalse(agent.is_trigger("/agentfoo"))
+        self.assertFalse(agent.is_trigger("please /agent"))
+
+    def test_operator_issue_body_starts_the_first_run(self):
+        trig = agent.pick_trigger(issue(), {}, self.allow, self.bot)
+        self.assertEqual(trig["id"], "body")
+
+    def test_bot_issue_body_is_not_an_instruction(self):
+        self.assertIsNone(
+            agent.pick_trigger(issue(author=self.bot), {}, self.allow, self.bot))
+
+    def test_bot_comment_is_ignored_even_if_it_is_allowlisted(self):
+        both = {"owner", self.bot}
+        c = comment(self.bot)
+        self.assertIsNone(agent.pick_trigger(
+            issue(author=self.bot, comments=[c]), {}, both, self.bot))
+
+    def test_operator_reply_on_our_pr_triggers_without_slash(self):
+        c = comment("owner")
+        trig = agent.pick_trigger(
+            issue(kind="pr", author=self.bot, comments=[c]), {}, self.allow,
+            self.bot)
+        self.assertEqual(trig, c)
+
+    def test_stranger_never_instructs_even_with_slash(self):
+        for body in ("hi", "/agent please"):
+            self.assertIsNone(agent.pick_trigger(
+                issue(kind="pr", author=self.bot,
+                      comments=[comment("stranger", body=body)]),
+                {}, self.allow, self.bot))
+
+    def test_watermark_hides_already_seen_comments(self):
+        seen = comment("owner", when="2026-01-01T00:00:00Z", cid="5")
+        entry = {"watermark": ("2026-01-02T00:00:00Z", "")}
+        self.assertIsNone(agent.pick_trigger(
+            issue(kind="pr", author=self.bot, comments=[seen]), entry,
+            self.allow, self.bot))
+
+
+class PromptTest(unittest.TestCase):
+    allow = {"owner"}
+    bot = "owner-agent"
+
+    def test_issue_and_discussion_use_the_same_trust_rule(self):
+        bg = issue(author="stranger", body="background from a stranger")
+        trig = comment("owner", body="/agent go")
+        prompt = agent.build_prompt("brief", bg, self.allow, ("", ""), trig,
+                                    self.bot)
+        self.assertIn("[TRUSTED — owner]", prompt)
+        self.assertIn("[UNTRUSTED — stranger]", prompt)
+
+    def test_agent_reply_is_not_replayed_as_discussion(self):
+        both = {"owner", self.bot}
+        bg = issue(comments=[comment(self.bot, body="my last summary")])
+        trig = comment("owner", body="/agent next")
+        prompt = agent.build_prompt("brief", bg, both, ("", ""), trig, self.bot)
+        self.assertNotIn("my last summary", prompt)
+
+
+class ReactionTest(unittest.TestCase):
+    def call(self, target):
+        seen = []
+        with mock.patch.object(agent, "sh",
+                               side_effect=lambda cmd, **kw: seen.append(cmd)):
+            agent.react("o/r", target, "eyes", 2)
+        return seen[0]
+
+    def test_comment_trigger_reacts_on_the_comment(self):
+        cmd = self.call(comment("owner", cid="42"))
+        self.assertIn("repos/o/r/issues/comments/42/reactions", cmd)
+
+    def test_issue_body_trigger_reacts_on_the_issue(self):
+        cmd = self.call({"id": "body", "url": ""})
+        self.assertIn("repos/o/r/issues/2/reactions", cmd)
+
+    def test_dry_run_posts_nothing(self):
+        with mock.patch.object(agent, "sh") as sh:
+            agent.react("o/r", comment("owner"), "eyes", 2, dry=True)
+        sh.assert_not_called()
+
+
+class StatusTest(unittest.TestCase):
+    def test_last_status_wins(self):
+        text = "STATUS: blocked\nmore work\nSTATUS: ready"
+        self.assertEqual(agent.status_of(text), "ready")
+
+    def test_missing_status_is_blocked(self):
+        self.assertEqual(agent.status_of("no verdict"), "blocked")
 
 
 if __name__ == "__main__":
