@@ -155,6 +155,19 @@ class ReactionTest(unittest.TestCase):
         sh.assert_not_called()
 
 
+class BotPrefixTest(unittest.TestCase):
+    def test_comments_are_marked_as_the_agents(self):
+        with mock.patch.object(agent, "gh") as gh:
+            agent.comment("o/r", 2, "issue", "hi", dry=False)
+        body = gh.call_args[0][-1]
+        self.assertTrue(body.startswith("\N{ROBOT FACE} "))
+
+    def test_dry_run_posts_nothing(self):
+        with mock.patch.object(agent, "gh") as gh:
+            agent.comment("o/r", 2, "issue", "hi", dry=True)
+        gh.assert_not_called()
+
+
 class AutoMergeTest(unittest.TestCase):
     def test_dry_run_and_missing_pr_post_nothing(self):
         with mock.patch.object(agent, "sh") as sh:
