@@ -535,6 +535,41 @@ def fetch_targets(repo: str, allow: set[str] | None = None,
     return out
 
 
+def cleanup(repo: str, targets: list[dict], state: dict) -> None:
+    """Drop workdirs and state entries once their issue and agent PR are closed."""
+    active = {int(t["work_num"]) for t in targets}
+    prefix = repo.replace("/", "__") + "__"
+    work_root = DATA / "work"
+    changed = False
+    if work_root.is_dir():
+        for w in work_root.iterdir():
+            if not w.name.startswith(prefix):
+                continue
+            try:
+                num = int(w.name[len(prefix):])
+            except ValueError:
+                continue
+            if num not in active:
+                shutil.rmtree(w, ignore_errors=True)
+                print(f"  cleaned workdir {w.name}", flush=True)
+    for key in list(state):
+        if not key.startswith(repo + "#"):
+            continue
+        try:
+            num = int(key.split("#", 1)[1])
+        except ValueError:
+            continue
+        if num not in active:
+            state.pop(key, None)
+            changed = True
+            print(f"  cleaned state {key}", flush=True)
+    if changed:
+        STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        tmp = STATE_PATH.with_suffix(".tmp")
+        tmp.write_text(json.dumps(state, indent=1))
+        tmp.replace(STATE_PATH)
+
+
 def tick(cfg: dict, dry: bool = False, only: str | None = None) -> int:
     allow = set(cfg.get("allowlist") or [])
     bot = str(cfg.get("bot") or "").strip().lstrip("@")
@@ -546,7 +581,10 @@ def tick(cfg: dict, dry: bool = False, only: str | None = None) -> int:
     worked = 0
 
     for repo in cfg["repos"]:
-        for t in fetch_targets(repo, allow, bot):
+        targets = fetch_targets(repo, allow, bot)
+        if not dry:
+            cleanup(repo, targets, state)
+        for t in targets:
             num, kind = t["number"], t["kind"]
             key = f"{repo}#{num}"
             if only and only not in (key, str(num)):

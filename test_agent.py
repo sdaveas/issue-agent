@@ -4,8 +4,11 @@
     python3 -m unittest -v test_agent
 """
 
+import json
 import subprocess
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import agent
@@ -203,3 +206,25 @@ class StatusTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CleanupTest(unittest.TestCase):
+    def test_removes_closed_workdirs_and_state(self):
+        with tempfile.TemporaryDirectory() as d:
+            data = Path(d)
+            work = data / "work"
+            (work / "o__r__1").mkdir(parents=True)
+            (work / "o__r__2").mkdir(parents=True)
+            (work / "o__other__9").mkdir(parents=True)
+            state = {"o/r#1": {}, "o/r#2": {}, "o/other#9": {}}
+            with mock.patch.object(agent, "DATA", data), \
+                    mock.patch.object(agent, "STATE_PATH", data / "state.json"):
+                agent.cleanup("o/r", [{"work_num": 2}], state)
+            self.assertFalse((work / "o__r__1").exists())
+            self.assertTrue((work / "o__r__2").exists())
+            self.assertTrue((work / "o__other__9").exists())
+            self.assertNotIn("o/r#1", state)
+            self.assertIn("o/r#2", state)
+            self.assertIn("o/other#9", state)
+            self.assertEqual(json.loads((data / "state.json").read_text()),
+                             {"o/r#2": {}, "o/other#9": {}})
